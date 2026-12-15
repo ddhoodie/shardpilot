@@ -1,0 +1,52 @@
+# Run from the repository root:
+#   docker compose -f deploy/docker-compose.yml up --build
+#   docker compose -f deploy/docker-compose.yml run --rm loadgen -scenario=hot-static
+# Node failure for recovery experiments:
+#   docker compose -f deploy/docker-compose.yml kill node2
+
+x-go: &go
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: shardpilot
+
+x-node-flags: &node-flags
+  - -listen=:9000
+  - -coordinator=http://coordinator:8000
+  - -max-inflight=8
+  - -service-time=1ms
+
+services:
+  coordinator:
+    <<: *go
+    command:
+      - /bin/coordinator
+      - -listen=:8000
+      - -nodes=n1=http://node1:9000,n2=http://node2:9000,n3=http://node3:9000
+      - -forecaster=http://forecaster:7000
+      - -policy=${POLICY:-static}
+      - -replicas=${REPLICAS:-0}
+    ports: ["8000:8000"]
+
+  node1:
+    <<: *go
+    entrypoint: [/bin/node, -id=n1, -advertise=http://node1:9000]
+    command: *node-flags
+  node2:
+    <<: *go
+    entrypoint: [/bin/node, -id=n2, -advertise=http://node2:9000]
+    command: *node-flags
+  node3:
+    <<: *go
+    entrypoint: [/bin/node, -id=n3, -advertise=http://node3:9000]
+    command: *node-flags
+
+  forecaster:
+    build: ../forecaster
+
+  loadgen:
+    <<: *go
+    profiles: [tools]
+    entrypoint: [/bin/loadgen, -coordinator=http://coordinator:8000, -out=/results/run.csv]
+    volumes:
+      - ../results:/results
