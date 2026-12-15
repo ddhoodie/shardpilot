@@ -1,9 +1,14 @@
 package node
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strconv"
 	"time"
 
+	"shardpilot/internal/api"
 	"shardpilot/internal/shardmap"
 )
 
@@ -49,13 +54,53 @@ func (s *Server) RunHeartbeats(stop <-chan struct{}) {
 	<-stop
 }
 
-func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#5") }
+func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	val, err := s.store.Get(r.PathValue("key"))
+	if err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.Write(val)
+}
 
-func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#5") }
+func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.store.Put(r.PathValue("key"), body); err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#7") }
 
-func (s *Server) handleShardMap(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#5") }
+func (s *Server) handleShardMap(w http.ResponseWriter, r *http.Request) {
+	var m shardmap.Map
+	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.store.ApplyMap(m, s.cfg.ID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) writeStoreErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrNotOwner):
+		w.Header().Set(api.HeaderMapVersion, strconv.FormatUint(s.store.Version(), 10))
+		http.Error(w, "moved", api.StatusMoved)
+	case errors.Is(err, ErrNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, ErrFrozen):
+		http.Error(w, "frozen", api.StatusFrozen)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
 
 func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
 
