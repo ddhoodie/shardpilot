@@ -13,8 +13,8 @@ x-go: &go
 x-node-flags: &node-flags
   - -listen=:9000
   - -coordinator=http://coordinator:8000
-  - -max-inflight=8
-  - -service-time=1ms
+  - -max-inflight=2
+  - -service-time=2ms
 
 services:
   coordinator:
@@ -26,6 +26,9 @@ services:
       - -forecaster=http://forecaster:7000
       - -policy=${POLICY:-static}
       - -replicas=${REPLICAS:-0}
+      - -load-log=/results/load.csv
+    volumes:
+      - ../results:/results
     ports: ["8000:8000"]
 
   node1:

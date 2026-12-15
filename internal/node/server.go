@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,10 +28,16 @@ type Config struct {
 type Server struct {
 	cfg   Config
 	store *Store
+	// slots limits how many KV requests run at once. Nil means no limit.
+	slots chan struct{}
 }
 
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, store: NewStore()}
+	var slots chan struct{}
+	if cfg.MaxInFlight > 0 {
+		slots = make(chan struct{}, cfg.MaxInFlight)
+	}
+	return &Server{cfg: cfg, store: NewStore(), slots: slots}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -55,7 +62,18 @@ func (s *Server) RunHeartbeats(stop <-chan struct{}) {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
-	val, err := s.store.Get(r.PathValue("key"))
+	key := r.PathValue("key")
+	if !s.store.Owns(shardmap.ShardOf(key)) {
+		s.writeStoreErr(w, ErrNotOwner)
+		return
+	}
+	release, err := s.acquire(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), api.StatusFrozen)
+		return
+	}
+	defer release()
+	val, err := s.store.Get(key)
 	if err != nil {
 		s.writeStoreErr(w, err)
 		return
@@ -64,19 +82,61 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	if !s.store.Owns(shardmap.ShardOf(key)) {
+		s.writeStoreErr(w, ErrNotOwner)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.store.Put(r.PathValue("key"), body); err != nil {
+	release, err := s.acquire(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), api.StatusFrozen)
+		return
+	}
+	defer release()
+	if err := s.store.Put(key, body); err != nil {
 		s.writeStoreErr(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#7") }
+// acquire waits for a free slot, then sleeps for ServiceTime while holding it.
+func (s *Server) acquire(ctx context.Context) (func(), error) {
+	if s.slots != nil {
+		select {
+		case s.slots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if s.cfg.ServiceTime > 0 {
+		timer := time.NewTimer(s.cfg.ServiceTime)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			s.release()
+			return nil, ctx.Err()
+		}
+	}
+	return s.release, nil
+}
+
+func (s *Server) release() {
+	if s.slots != nil {
+		<-s.slots
+	}
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(s.store.TakeStats(s.cfg.ID))
+}
 
 func (s *Server) handleShardMap(w http.ResponseWriter, r *http.Request) {
 	var m shardmap.Map
@@ -102,15 +162,71 @@ func (s *Server) writeStoreErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
+func (s *Server) shardID(w http.ResponseWriter, r *http.Request) (shardmap.ShardID, bool) {
+	n, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "bad shard id", http.StatusBadRequest)
+		return 0, false
+	}
+	return shardmap.ShardID(n), true
+}
 
-func (s *Server) handleUnfreeze(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
+func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.shardID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.Freeze(id); err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
-func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
+func (s *Server) handleUnfreeze(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.shardID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.Unfreeze(id); err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
-func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
+func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.shardID(w, r)
+	if !ok {
+		return
+	}
+	dump, err := s.store.Export(id)
+	if err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(dump)
+}
 
-func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#8") }
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	var dump api.ShardDump
+	if err := json.NewDecoder(r.Body).Decode(&dump); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.store.Import(dump)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.shardID(w, r)
+	if !ok {
+		return
+	}
+	s.store.Delete(id)
+	w.WriteHeader(http.StatusNoContent)
+}
 
 func (s *Server) handleReplicate(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#21") }
 

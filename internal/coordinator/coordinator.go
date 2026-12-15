@@ -3,13 +3,18 @@ package coordinator
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
+	"shardpilot/internal/api"
 	"shardpilot/internal/policy"
 	"shardpilot/internal/shardmap"
 )
@@ -20,6 +25,8 @@ type Config struct {
 	ReplicaCount int
 	Interval     time.Duration
 	Policy       policy.Policy
+	// LoadLog is a CSV of per-shard ops/s. Empty disables the file.
+	LoadLog string
 	// HeartbeatTimeout is how long a node may stay silent before it is
 	// declared dead.
 	HeartbeatTimeout time.Duration
@@ -86,8 +93,80 @@ func (c *Coordinator) Run(ctx context.Context) {
 }
 
 func (c *Coordinator) collectStats(ctx context.Context) (policy.Stats, error) {
-	// TODO(#11): GET /stats from every node, merge into ops/s per shard.
-	return policy.Stats{At: time.Now(), Window: c.cfg.Interval}, nil
+	m := c.Map()
+	load := make(map[shardmap.ShardID]float64)
+	var got int
+	for id, addr := range m.Nodes {
+		st, err := c.fetchStats(ctx, addr)
+		if err != nil {
+			log.Printf("stats %s: %v", id, err)
+			continue
+		}
+		got++
+		secs := st.WindowEnd.Sub(st.WindowStart).Seconds()
+		if secs <= 0 {
+			secs = c.cfg.Interval.Seconds()
+		}
+		if secs <= 0 {
+			secs = 1
+		}
+		for _, sh := range st.Shards {
+			load[sh.Shard] += float64(sh.Reads+sh.Writes) / secs
+		}
+	}
+	if got == 0 && len(m.Nodes) > 0 {
+		return policy.Stats{}, fmt.Errorf("no node stats")
+	}
+	out := policy.Stats{At: time.Now(), Window: c.cfg.Interval, ShardLoad: load}
+	if err := c.appendLoad(out); err != nil {
+		log.Printf("load log: %v", err)
+	}
+	log.Printf("load shards=%d", len(load))
+	return out, nil
+}
+
+func (c *Coordinator) fetchStats(ctx context.Context, addr string) (api.NodeStats, error) {
+	body, err := c.call(ctx, http.MethodGet, addr+"/stats", nil)
+	if err != nil {
+		return api.NodeStats{}, err
+	}
+	var st api.NodeStats
+	if err := json.Unmarshal(body, &st); err != nil {
+		return api.NodeStats{}, err
+	}
+	return st, nil
+}
+
+func (c *Coordinator) appendLoad(st policy.Stats) error {
+	if c.cfg.LoadLog == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(c.cfg.LoadLog), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(c.cfg.LoadLog, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	w := csv.NewWriter(f)
+	if info.Size() == 0 {
+		if err := w.Write([]string{"time", "shard", "ops_per_s"}); err != nil {
+			return err
+		}
+	}
+	ts := st.At.Format(time.RFC3339Nano)
+	for shard, ops := range st.ShardLoad {
+		if err := w.Write([]string{ts, strconv.Itoa(int(shard)), strconv.FormatFloat(ops, 'f', 3, 64)}); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
 }
 
 // Update clones the map, applies fn, bumps Version, and pushes the result.

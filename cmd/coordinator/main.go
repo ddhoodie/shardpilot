@@ -21,6 +21,7 @@ func main() {
 	policyName := flag.String("policy", "static", "static | reactive | predictive")
 	forecaster := flag.String("forecaster", "http://localhost:7000", "forecaster address")
 	hbTimeout := flag.Duration("heartbeat-timeout", 2*time.Second, "silence after which a node is declared dead")
+	loadLog := flag.String("load-log", "results/load.csv", "CSV of ops/s per shard, empty to disable")
 	flag.Parse()
 
 	ids, addrs := parseNodes(*nodes)
@@ -35,6 +36,7 @@ func main() {
 		ReplicaCount:     *replicas,
 		Interval:         *interval,
 		Policy:           pol,
+		LoadLog:          *loadLog,
 		HeartbeatTimeout: *hbTimeout,
 	})
 	ctx := context.Background()
