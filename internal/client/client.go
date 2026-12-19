@@ -142,7 +142,11 @@ func (c *Client) do(ctx context.Context, method, key string, value []byte) ([]by
 		}
 		code, body, err := c.one(ctx, method, addr, key, value)
 		if err != nil {
-			return nil, "error", err
+			if refreshErr := c.Refresh(ctx); refreshErr != nil {
+				return nil, "error", refreshErr
+			}
+			sawMove = true
+			continue
 		}
 		switch code {
 		case http.StatusNotFound:
