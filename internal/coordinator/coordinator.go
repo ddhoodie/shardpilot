@@ -39,6 +39,8 @@ type Coordinator struct {
 	mu       sync.RWMutex
 	m        shardmap.Map
 	lastSeen map[shardmap.NodeID]time.Time
+	dead     map[shardmap.NodeID]time.Time
+	started  time.Time
 }
 
 func New(cfg Config) *Coordinator {
@@ -47,6 +49,8 @@ func New(cfg Config) *Coordinator {
 		client:   &http.Client{Timeout: 5 * time.Second},
 		m:        shardmap.RoundRobin(cfg.Nodes, cfg.Addrs, cfg.ReplicaCount),
 		lastSeen: make(map[shardmap.NodeID]time.Time),
+		dead:     make(map[shardmap.NodeID]time.Time),
+		started:  time.Now(),
 	}
 }
 
@@ -54,6 +58,7 @@ func (c *Coordinator) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /shardmap", c.handleShardMap)
 	mux.HandleFunc("POST /heartbeat", c.handleHeartbeat)
+	mux.HandleFunc("GET /nodes/health", c.handleNodeHealth)
 	return mux
 }
 
@@ -246,6 +251,44 @@ func (c *Coordinator) handleShardMap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
-	// TODO(#19)
-	http.Error(w, "not implemented, see issue #19", http.StatusNotImplemented)
+	var hb api.Heartbeat
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&hb); err != nil {
+		http.Error(w, "invalid heartbeat", http.StatusBadRequest)
+		return
+	}
+	if want, ok := c.cfg.Addrs[hb.Node]; !ok || hb.Node == "" || hb.Addr != want {
+		http.Error(w, "unknown node or address", http.StatusBadRequest)
+		return
+	}
+	// Use coordinator receipt time so node clock skew cannot cause false death.
+	now := time.Now()
+	c.mu.Lock()
+	_, resumed := c.dead[hb.Node]
+	delete(c.dead, hb.Node)
+	c.lastSeen[hb.Node] = now
+	c.mu.Unlock()
+	if resumed {
+		log.Printf("node heartbeat resumed node=%s at=%s", hb.Node, now.Format(time.RFC3339Nano))
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *Coordinator) handleNodeHealth(w http.ResponseWriter, r *http.Request) {
+	c.mu.RLock()
+	status := make([]api.NodeHealth, 0, len(c.cfg.Nodes))
+	for _, id := range c.cfg.Nodes {
+		h := api.NodeHealth{Node: id, State: "starting"}
+		if seen, ok := c.lastSeen[id]; ok {
+			h.State = "alive"
+			h.LastSeen = &seen
+		}
+		if detected, ok := c.dead[id]; ok {
+			h.State = "dead"
+			h.DetectedAt = &detected
+		}
+		status = append(status, h)
+	}
+	c.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(status)
 }

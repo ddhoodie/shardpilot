@@ -28,3 +28,17 @@ POLICY=reactive docker compose -f deploy/docker-compose.yml up --build
 docker compose -f deploy/docker-compose.yml run --rm loadgen -scenario=hot-static -rate=2000 -duration=3m
 docker compose -f deploy/docker-compose.yml kill node2
 ```
+
+## Heartbeats
+
+Nodes report to the coordinator every 500 ms. The coordinator marks a node
+dead after 2 s without a heartbeat and logs the detection time; a later
+heartbeat marks it alive again. `GET /nodes/health` on the coordinator returns
+`starting`, `alive`, or `dead` for each configured node, along with the last
+heartbeat and detection times. These are liveness observations; promotion and
+data recovery are separate steps.
+
+For experiments, set `HEARTBEAT_INTERVAL` and `HEARTBEAT_TIMEOUT` in Compose
+(for example, `HEARTBEAT_TIMEOUT=1s`). The coordinator uses its own receipt time
+for detection, so clock differences between containers do not affect the
+timeout.
