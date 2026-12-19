@@ -33,7 +33,7 @@ services:
       - -load-log=/results/load.csv
     volumes:
       - ../results:/results
-    ports: ["8000:8000"]
+    ports: ["${COORDINATOR_PORT:-8000}:8000"]
 
   node1:
     <<: *go
@@ -55,5 +55,12 @@ services:
     <<: *go
     profiles: [tools]
     entrypoint: [/bin/loadgen, -coordinator=http://coordinator:8000, -out=/results/run.csv]
+    volumes:
+      - ../results:/results
+
+  recoveryexp:
+    <<: *go
+    profiles: [tools]
+    entrypoint: [/bin/recoveryexp, -coordinator=http://coordinator:8000]
     volumes:
       - ../results:/results

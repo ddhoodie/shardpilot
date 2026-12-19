@@ -78,3 +78,39 @@ restored replica assignments. A returning node receives the current map.
 If a shard has no seeded live backup, there is no copy to promote and that
 shard remains unavailable. This prototype measures a single abrupt node
 failure, with the coordinator and other nodes still running.
+
+## Recovery experiment
+
+Run one fresh, isolated Compose stack per configuration from the repository
+root. The script uses the static policy, one backup per shard, and abruptly
+kills `node2` after three seconds of writes to one of its shards:
+
+```sh
+scripts/run_recovery.sh sync 1s
+scripts/run_recovery.sh async 1s
+scripts/run_recovery.sh sync 2s
+scripts/run_recovery.sh async 2s
+python -m pip install -r analysis/requirements.txt
+python analysis/plot_recovery.py results/recovery-*/summary.json
+```
+
+Each run writes `summary.json` and `writes.csv` under its own ignored `results/`
+directory. `summary.json` gives the time from the Docker crash timestamp to
+failure detection, the first successful read from the promoted backup, and
+publication of a replacement backup. It also counts writes acknowledged before
+the crash that are retained, lost, or unverified after failover. An unverified
+read is not counted as data loss. `writes.csv` lets you inspect each audited
+key. The plot compares recovery times and the share of acknowledged writes
+lost across runs. [Sample results](docs/recovery-experiment.md) show one run
+per mode and timeout setting.
+
+The default artificial backup delay is 40 ms; set `REPLICATION_DELAY` to change
+the async loss window. `WRITE_RATE` (default 80 writes/s),
+`PRECRASH_SECONDS` (default 3), and `COORDINATOR_PORT` can also be set for the
+script. Keep these settings equal when comparing replication modes. Use
+repeated runs for conclusions: the detector
+polls periodically and the number of writes in flight at the crash varies.
+The measurement starts only after a seeded backup has the sentinel value.
+`crash.txt` uses Docker's container finish timestamp, and only earlier write
+acknowledgements enter the loss count. This experiment covers one node crash
+with a live seeded backup; it does not model a coordinator crash.

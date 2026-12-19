@@ -216,9 +216,22 @@ func (s *Store) Unfreeze(id shardmap.ShardID) error {
 	return nil
 }
 
-func (s *Store) Export(id shardmap.ShardID) (api.ShardDump, error) {
-	sh, ok := s.shardFor(id)
-	if !ok {
+// Export is available for a current primary or assigned backup so recovery
+// experiments can verify which acknowledged writes reached the backup.
+func (s *Store) Export(id shardmap.ShardID, self shardmap.NodeID) (api.ShardDump, error) {
+	s.mu.RLock()
+	allowed := s.owned[id]
+	if int(id) >= 0 && int(id) < len(s.m.Shards) {
+		for _, replica := range s.m.Shards[id].Replicas {
+			if replica == self {
+				allowed = true
+				break
+			}
+		}
+	}
+	sh := s.shards[id]
+	s.mu.RUnlock()
+	if !allowed || sh == nil {
 		return api.ShardDump{}, ErrNotOwner
 	}
 	sh.mu.Lock()

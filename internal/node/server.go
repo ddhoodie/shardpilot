@@ -291,7 +291,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dump, err := s.store.Export(id)
+	dump, err := s.store.Export(id, s.cfg.ID)
 	if err != nil {
 		s.writeStoreErr(w, err)
 		return
