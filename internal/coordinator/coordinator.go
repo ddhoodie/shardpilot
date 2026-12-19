@@ -45,9 +45,11 @@ type Coordinator struct {
 
 func New(cfg Config) *Coordinator {
 	return &Coordinator{
-		cfg:      cfg,
-		client:   &http.Client{Timeout: 5 * time.Second},
-		m:        shardmap.RoundRobin(cfg.Nodes, cfg.Addrs, cfg.ReplicaCount),
+		cfg:    cfg,
+		client: &http.Client{Timeout: 5 * time.Second},
+		// A replica appears in the published map only after its first copy
+		// has been imported successfully.
+		m:        shardmap.RoundRobin(cfg.Nodes, cfg.Addrs, 0),
 		lastSeen: make(map[shardmap.NodeID]time.Time),
 		dead:     make(map[shardmap.NodeID]time.Time),
 		started:  time.Now(),
@@ -76,6 +78,9 @@ func (c *Coordinator) Run(ctx context.Context) {
 			return
 		}
 	}
+	if err := c.bootstrapReplicas(ctx); err != nil {
+		log.Printf("bootstrap replicas: %v", err)
+	}
 	t := time.NewTicker(c.cfg.Interval)
 	defer t.Stop()
 	for {
@@ -83,6 +88,9 @@ func (c *Coordinator) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		if err := c.bootstrapReplicas(ctx); err != nil {
+			log.Printf("bootstrap replicas: %v", err)
 		}
 		stats, err := c.collectStats(ctx)
 		if err != nil {
