@@ -11,9 +11,12 @@ import (
 )
 
 var (
-	ErrNotOwner = errors.New("shard not owned by this node")
-	ErrFrozen   = errors.New("shard is frozen for migration")
-	ErrNotFound = errors.New("key not found")
+	ErrNotOwner               = errors.New("shard not owned by this node")
+	ErrFrozen                 = errors.New("shard is frozen for migration")
+	ErrNotFound               = errors.New("key not found")
+	ErrReplicaNotReady        = errors.New("replica has no seeded shard")
+	ErrReplicationUnavailable = errors.New("replication unavailable")
+	ErrReplicationQueueFull   = errors.New("replication queue full")
 )
 
 type shard struct {
@@ -24,12 +27,14 @@ type shard struct {
 	writes int64
 }
 
-// Store keeps only the shards this node currently owns.
+// Store keeps primary shards and staged copies of backup shards. Only primary
+// shards are in owned and may serve client requests.
 type Store struct {
 	mu          sync.RWMutex
 	shards      map[shardmap.ShardID]*shard
 	owned       map[shardmap.ShardID]bool
 	version     uint64
+	m           shardmap.Map
 	windowStart time.Time
 }
 
@@ -51,7 +56,11 @@ func (s *Store) ApplyMap(m shardmap.Map, self shardmap.NodeID) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m.Version < s.version {
+		return
+	}
 	s.version = m.Version
+	s.m = m.Clone()
 	s.owned = owned
 	for id := range owned {
 		if s.shards[id] == nil {
@@ -82,18 +91,81 @@ func (s *Store) Get(key string) ([]byte, error) {
 }
 
 func (s *Store) Put(key string, value []byte) error {
-	sh, ok := s.shardFor(shardmap.ShardOf(key))
-	if !ok {
+	return s.PutWith(key, value, nil)
+}
+
+// PutWith serializes writes to a shard, including the replication step.
+// Holding the map read lock also prevents a role change during that step.
+func (s *Store) PutWith(key string, value []byte, beforeCommit func(shardmap.Assignment, map[shardmap.NodeID]string) error) error {
+	id := shardmap.ShardOf(key)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.owned[id] || s.shards[id] == nil {
 		return ErrNotOwner
 	}
+	sh := s.shards[id]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.frozen {
 		return ErrFrozen
 	}
+	if beforeCommit != nil {
+		if err := beforeCommit(s.m.Shards[id], s.m.Nodes); err != nil {
+			return err
+		}
+	}
 	sh.data[key] = append([]byte(nil), value...)
 	sh.writes++
 	return nil
+}
+
+// Replicate applies an update only to a seeded backup in the current epoch.
+func (s *Store) Replicate(req api.ReplicateRequest, self shardmap.NodeID) error {
+	if req.Shard != shardmap.ShardOf(req.Key) {
+		return ErrNotOwner
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if int(req.Shard) < 0 || int(req.Shard) >= len(s.m.Shards) {
+		return ErrNotOwner
+	}
+	a := s.m.Shards[req.Shard]
+	allowed := false
+	for _, id := range a.Replicas {
+		if id == self {
+			allowed = true
+			break
+		}
+	}
+	if !allowed || a.Epoch != req.Epoch {
+		return ErrNotOwner
+	}
+	sh := s.shards[req.Shard]
+	if sh == nil {
+		return ErrReplicaNotReady
+	}
+	sh.mu.Lock()
+	sh.data[req.Key] = append([]byte(nil), req.Value...)
+	sh.mu.Unlock()
+	return nil
+}
+
+func (s *Store) IsReplicationCurrent(id shardmap.ShardID, self shardmap.NodeID, epoch uint64, targets []string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if int(id) < 0 || int(id) >= len(s.m.Shards) {
+		return false
+	}
+	a := s.m.Shards[id]
+	if a.Primary != self || a.Epoch != epoch || len(a.Replicas) != len(targets) {
+		return false
+	}
+	for i, replica := range a.Replicas {
+		if s.m.Nodes[replica] != targets[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) Owns(id shardmap.ShardID) bool {
@@ -144,9 +216,22 @@ func (s *Store) Unfreeze(id shardmap.ShardID) error {
 	return nil
 }
 
-func (s *Store) Export(id shardmap.ShardID) (api.ShardDump, error) {
-	sh, ok := s.shardFor(id)
-	if !ok {
+// Export is available for a current primary or assigned backup so recovery
+// experiments can verify which acknowledged writes reached the backup.
+func (s *Store) Export(id shardmap.ShardID, self shardmap.NodeID) (api.ShardDump, error) {
+	s.mu.RLock()
+	allowed := s.owned[id]
+	if int(id) >= 0 && int(id) < len(s.m.Shards) {
+		for _, replica := range s.m.Shards[id].Replicas {
+			if replica == self {
+				allowed = true
+				break
+			}
+		}
+	}
+	sh := s.shards[id]
+	s.mu.RUnlock()
+	if !allowed || sh == nil {
 		return api.ShardDump{}, ErrNotOwner
 	}
 	sh.mu.Lock()
@@ -158,7 +243,7 @@ func (s *Store) Export(id shardmap.ShardID) (api.ShardDump, error) {
 	return api.ShardDump{Shard: id, Data: data}, nil
 }
 
-// Import stores the dump and makes this node the owner of the shard.
+// Import stages a shard dump. ApplyMap decides whether it may serve clients.
 func (s *Store) Import(d api.ShardDump) {
 	sh := &shard{data: make(map[string][]byte, len(d.Data))}
 	for k, v := range d.Data {
@@ -166,7 +251,6 @@ func (s *Store) Import(d api.ShardDump) {
 	}
 	s.mu.Lock()
 	s.shards[d.Shard] = sh
-	s.owned[d.Shard] = true
 	s.mu.Unlock()
 }
 
