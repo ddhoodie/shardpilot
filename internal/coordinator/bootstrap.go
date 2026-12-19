@@ -19,20 +19,15 @@ func (c *Coordinator) bootstrapReplicas(ctx context.Context) error {
 	if c.cfg.ReplicaCount <= 0 {
 		return nil
 	}
-	desired := shardmap.RoundRobin(c.cfg.Nodes, c.cfg.Addrs, c.cfg.ReplicaCount)
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	var firstErr error
-	for shard, assignment := range desired.Shards {
-		for _, backup := range assignment.Replicas {
-			current := c.Map().Shards[shard]
-			if hasReplica(current.Replicas, backup) {
-				continue
+	for shard := range c.Map().Shards {
+		if err := c.reReplicate(ctx, shardmap.ShardID(shard)); err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			if err := c.seedReplica(ctx, shardmap.ShardID(shard), current.Primary, backup); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				log.Printf("seed replica shard=%d primary=%s backup=%s: %v", shard, current.Primary, backup, err)
-			}
+			log.Printf("seed replica shard=%d: %v", shard, err)
 		}
 	}
 	return firstErr

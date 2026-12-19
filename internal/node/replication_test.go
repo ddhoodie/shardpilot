@@ -134,3 +134,19 @@ func assertPutOK(t *testing.T, result <-chan int) {
 		t.Fatal("put did not finish")
 	}
 }
+
+func TestOlderMapCannotRestorePrimaryRole(t *testing.T) {
+	store := NewStore()
+	old := shardmap.RoundRobin([]shardmap.NodeID{"n1", "n2"}, map[shardmap.NodeID]string{
+		"n1": "http://n1", "n2": "http://n2",
+	}, 1)
+	store.ApplyMap(old, "n1")
+	newer := old.Clone()
+	newer.Version++
+	newer.Shards[0].Primary = "n2"
+	store.ApplyMap(newer, "n1")
+	store.ApplyMap(old, "n1")
+	if store.Owns(0) || store.Version() != newer.Version {
+		t.Fatal("stale map restored primary ownership")
+	}
+}

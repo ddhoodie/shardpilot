@@ -39,7 +39,7 @@ func (s *Server) replicationQueue(id shardmap.ShardID) chan replicationJob {
 func (s *Server) runReplicationQueue(queue <-chan replicationJob) {
 	for job := range queue {
 		failing := false
-		for s.store.IsPrimaryEpoch(job.request.Shard, s.cfg.ID, job.request.Epoch) {
+		for s.store.IsReplicationCurrent(job.request.Shard, s.cfg.ID, job.request.Epoch, job.targets) {
 			if err := s.sendReplication(context.Background(), job); err == nil {
 				if failing {
 					log.Printf("replication resumed shard=%d", job.request.Shard)

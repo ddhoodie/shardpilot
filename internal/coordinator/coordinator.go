@@ -37,6 +37,7 @@ type Coordinator struct {
 	client *http.Client
 
 	mu       sync.RWMutex
+	opMu     sync.Mutex
 	m        shardmap.Map
 	lastSeen map[shardmap.NodeID]time.Time
 	dead     map[shardmap.NodeID]time.Time
@@ -88,6 +89,9 @@ func (c *Coordinator) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		if err := c.pushMap(ctx); err != nil {
+			log.Printf("refresh node maps: %v", err)
 		}
 		if err := c.bootstrapReplicas(ctx); err != nil {
 			log.Printf("bootstrap replicas: %v", err)
@@ -205,7 +209,16 @@ func (c *Coordinator) pushMap(ctx context.Context) error {
 	}
 	var first error
 	for id, addr := range m.Nodes {
-		if err := c.putMap(ctx, addr, payload); err != nil {
+		c.mu.RLock()
+		_, dead := c.dead[id]
+		c.mu.RUnlock()
+		if dead {
+			continue
+		}
+		pushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := c.putMap(pushCtx, addr, payload)
+		cancel()
+		if err != nil {
 			err = fmt.Errorf("push map to %s: %w", id, err)
 			if first == nil {
 				first = err
@@ -272,13 +285,31 @@ func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	c.mu.Lock()
 	_, resumed := c.dead[hb.Node]
+	_, first := c.lastSeen[hb.Node]
 	delete(c.dead, hb.Node)
 	c.lastSeen[hb.Node] = now
 	c.mu.Unlock()
 	if resumed {
 		log.Printf("node heartbeat resumed node=%s at=%s", hb.Node, now.Format(time.RFC3339Nano))
 	}
+	if resumed || !first {
+		go c.pushMapToNode(hb.Node)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *Coordinator) pushMapToNode(id shardmap.NodeID) {
+	m := c.Map()
+	payload, err := json.Marshal(m)
+	if err != nil {
+		log.Printf("map for %s: %v", id, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.putMap(ctx, m.Nodes[id], payload); err != nil {
+		log.Printf("push map to resumed node %s: %v", id, err)
+	}
 }
 
 func (c *Coordinator) handleNodeHealth(w http.ResponseWriter, r *http.Request) {

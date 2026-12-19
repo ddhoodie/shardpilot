@@ -65,3 +65,16 @@ active. A crash can lose acknowledged asynchronous writes still in that queue.
 Set `REPLICATION_DELAY` in Compose to slow the backup deliberately (for
 example, `REPLICATION_DELAY=100ms`) and make the difference between the two
 modes visible. The default is no extra delay. These copies remain in RAM.
+
+## Node failover
+
+When a heartbeat timeout marks a node dead, the coordinator promotes a seeded
+live backup for each affected shard, increments its epoch, removes the dead
+node from replica assignments, and seeds replacement backups on surviving
+nodes. Clients refresh their shard map after connection errors and retry.
+`GET /nodes/health` reports liveness; `/shardmap` shows promotion and the
+restored replica assignments. A returning node receives the current map.
+
+If a shard has no seeded live backup, there is no copy to promote and that
+shard remains unavailable. This prototype measures a single abrupt node
+failure, with the coordinator and other nodes still running.

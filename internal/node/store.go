@@ -56,6 +56,9 @@ func (s *Store) ApplyMap(m shardmap.Map, self shardmap.NodeID) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m.Version < s.version {
+		return
+	}
 	s.version = m.Version
 	s.m = m.Clone()
 	s.owned = owned
@@ -147,10 +150,22 @@ func (s *Store) Replicate(req api.ReplicateRequest, self shardmap.NodeID) error 
 	return nil
 }
 
-func (s *Store) IsPrimaryEpoch(id shardmap.ShardID, self shardmap.NodeID, epoch uint64) bool {
+func (s *Store) IsReplicationCurrent(id shardmap.ShardID, self shardmap.NodeID, epoch uint64, targets []string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return int(id) >= 0 && int(id) < len(s.m.Shards) && s.m.Shards[id].Primary == self && s.m.Shards[id].Epoch == epoch
+	if int(id) < 0 || int(id) >= len(s.m.Shards) {
+		return false
+	}
+	a := s.m.Shards[id]
+	if a.Primary != self || a.Epoch != epoch || len(a.Replicas) != len(targets) {
+		return false
+	}
+	for i, replica := range a.Replicas {
+		if s.m.Nodes[replica] != targets[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) Owns(id shardmap.ShardID) bool {
