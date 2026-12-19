@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"shardpilot/internal/api"
@@ -28,13 +29,18 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	// SyncReplication selects synchronous or asynchronous replication.
 	SyncReplication bool
+	// ReplicationDelay is applied by a backup before accepting each update.
+	ReplicationDelay time.Duration
 }
 
 type Server struct {
 	cfg   Config
 	store *Store
 	// slots limits how many KV requests run at once. Nil means no limit.
-	slots chan struct{}
+	slots             chan struct{}
+	replicationClient *http.Client
+	queueMu           sync.Mutex
+	queues            map[shardmap.ShardID]chan replicationJob
 }
 
 func New(cfg Config) *Server {
@@ -42,7 +48,9 @@ func New(cfg Config) *Server {
 	if cfg.MaxInFlight > 0 {
 		slots = make(chan struct{}, cfg.MaxInFlight)
 	}
-	return &Server{cfg: cfg, store: NewStore(), slots: slots}
+	return &Server{cfg: cfg, store: NewStore(), slots: slots,
+		replicationClient: &http.Client{Timeout: 2 * time.Second},
+		queues:            make(map[shardmap.ShardID]chan replicationJob)}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -152,7 +160,34 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if err := s.store.Put(key, body); err != nil {
+	if err := s.store.PutWith(key, body, func(a shardmap.Assignment, nodes map[shardmap.NodeID]string) error {
+		if len(a.Replicas) == 0 {
+			return nil
+		}
+		job := replicationJob{request: api.ReplicateRequest{
+			Shard: shardmap.ShardOf(key), Epoch: a.Epoch, Key: key, Value: append([]byte(nil), body...),
+		}}
+		for _, id := range a.Replicas {
+			addr := nodes[id]
+			if addr == "" {
+				return ErrReplicationUnavailable
+			}
+			job.targets = append(job.targets, addr)
+		}
+		if s.cfg.SyncReplication {
+			if err := s.sendReplication(r.Context(), job); err != nil {
+				return fmt.Errorf("%w: %v", ErrReplicationUnavailable, err)
+			}
+			return nil
+		}
+		queue := s.replicationQueue(job.request.Shard)
+		select {
+		case queue <- job:
+			return nil
+		default:
+			return ErrReplicationQueueFull
+		}
+	}); err != nil {
 		s.writeStoreErr(w, err)
 		return
 	}
@@ -211,6 +246,8 @@ func (s *Server) writeStoreErr(w http.ResponseWriter, err error) {
 		http.Error(w, "not found", http.StatusNotFound)
 	case errors.Is(err, ErrFrozen):
 		http.Error(w, "frozen", api.StatusFrozen)
+	case errors.Is(err, ErrReplicaNotReady), errors.Is(err, ErrReplicationUnavailable), errors.Is(err, ErrReplicationQueueFull):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	default:
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
@@ -282,7 +319,27 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleReplicate(w http.ResponseWriter, r *http.Request) { notImplemented(w, "#21") }
+func (s *Server) handleReplicate(w http.ResponseWriter, r *http.Request) {
+	var req api.ReplicateRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid replication request", http.StatusBadRequest)
+		return
+	}
+	if s.cfg.ReplicationDelay > 0 {
+		timer := time.NewTimer(s.cfg.ReplicationDelay)
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+	}
+	if err := s.store.Replicate(req, s.cfg.ID); err != nil {
+		s.writeStoreErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
 func notImplemented(w http.ResponseWriter, issue string) {
 	http.Error(w, "not implemented, see issue "+issue, http.StatusNotImplemented)

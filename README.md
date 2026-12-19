@@ -53,3 +53,15 @@ are retried on later control-loop ticks.
 
 Continuous write replication and failover are separate steps. This bootstrap
 stage alone does not keep a backup current after new writes.
+
+## Write replication
+
+With a seeded backup, the primary sends each subsequent write to that backup.
+`SYNC_REPLICATION=true` acknowledges a write after the backup accepts it;
+`SYNC_REPLICATION=false` acknowledges after placing it in a bounded in-memory
+queue. The queue sends writes in shard order and retries while the primary is
+active. A crash can lose acknowledged asynchronous writes still in that queue.
+
+Set `REPLICATION_DELAY` in Compose to slow the backup deliberately (for
+example, `REPLICATION_DELAY=100ms`) and make the difference between the two
+modes visible. The default is no extra delay. These copies remain in RAM.

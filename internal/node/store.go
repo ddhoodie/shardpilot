@@ -11,9 +11,12 @@ import (
 )
 
 var (
-	ErrNotOwner = errors.New("shard not owned by this node")
-	ErrFrozen   = errors.New("shard is frozen for migration")
-	ErrNotFound = errors.New("key not found")
+	ErrNotOwner               = errors.New("shard not owned by this node")
+	ErrFrozen                 = errors.New("shard is frozen for migration")
+	ErrNotFound               = errors.New("key not found")
+	ErrReplicaNotReady        = errors.New("replica has no seeded shard")
+	ErrReplicationUnavailable = errors.New("replication unavailable")
+	ErrReplicationQueueFull   = errors.New("replication queue full")
 )
 
 type shard struct {
@@ -31,6 +34,7 @@ type Store struct {
 	shards      map[shardmap.ShardID]*shard
 	owned       map[shardmap.ShardID]bool
 	version     uint64
+	m           shardmap.Map
 	windowStart time.Time
 }
 
@@ -53,6 +57,7 @@ func (s *Store) ApplyMap(m shardmap.Map, self shardmap.NodeID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.version = m.Version
+	s.m = m.Clone()
 	s.owned = owned
 	for id := range owned {
 		if s.shards[id] == nil {
@@ -83,18 +88,69 @@ func (s *Store) Get(key string) ([]byte, error) {
 }
 
 func (s *Store) Put(key string, value []byte) error {
-	sh, ok := s.shardFor(shardmap.ShardOf(key))
-	if !ok {
+	return s.PutWith(key, value, nil)
+}
+
+// PutWith serializes writes to a shard, including the replication step.
+// Holding the map read lock also prevents a role change during that step.
+func (s *Store) PutWith(key string, value []byte, beforeCommit func(shardmap.Assignment, map[shardmap.NodeID]string) error) error {
+	id := shardmap.ShardOf(key)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.owned[id] || s.shards[id] == nil {
 		return ErrNotOwner
 	}
+	sh := s.shards[id]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.frozen {
 		return ErrFrozen
 	}
+	if beforeCommit != nil {
+		if err := beforeCommit(s.m.Shards[id], s.m.Nodes); err != nil {
+			return err
+		}
+	}
 	sh.data[key] = append([]byte(nil), value...)
 	sh.writes++
 	return nil
+}
+
+// Replicate applies an update only to a seeded backup in the current epoch.
+func (s *Store) Replicate(req api.ReplicateRequest, self shardmap.NodeID) error {
+	if req.Shard != shardmap.ShardOf(req.Key) {
+		return ErrNotOwner
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if int(req.Shard) < 0 || int(req.Shard) >= len(s.m.Shards) {
+		return ErrNotOwner
+	}
+	a := s.m.Shards[req.Shard]
+	allowed := false
+	for _, id := range a.Replicas {
+		if id == self {
+			allowed = true
+			break
+		}
+	}
+	if !allowed || a.Epoch != req.Epoch {
+		return ErrNotOwner
+	}
+	sh := s.shards[req.Shard]
+	if sh == nil {
+		return ErrReplicaNotReady
+	}
+	sh.mu.Lock()
+	sh.data[req.Key] = append([]byte(nil), req.Value...)
+	sh.mu.Unlock()
+	return nil
+}
+
+func (s *Store) IsPrimaryEpoch(id shardmap.ShardID, self shardmap.NodeID, epoch uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return int(id) >= 0 && int(id) < len(s.m.Shards) && s.m.Shards[id].Primary == self && s.m.Shards[id].Epoch == epoch
 }
 
 func (s *Store) Owns(id shardmap.ShardID) bool {

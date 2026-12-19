@@ -19,6 +19,7 @@ func main() {
 	serviceTime := flag.Duration("service-time", 0, "artificial time spent on each request, e.g. 1ms")
 	heartbeatInterval := flag.Duration("heartbeat-interval", 500*time.Millisecond, "time between coordinator heartbeats")
 	syncRepl := flag.Bool("sync-replication", true, "acknowledge writes only after replicas have them")
+	replicationDelay := flag.Duration("replication-delay", 0, "artificial delay before a backup accepts a replicated write")
 	flag.Parse()
 
 	srv := node.New(node.Config{
@@ -29,6 +30,7 @@ func main() {
 		ServiceTime:       *serviceTime,
 		HeartbeatInterval: *heartbeatInterval,
 		SyncReplication:   *syncRepl,
+		ReplicationDelay:  *replicationDelay,
 	})
 	go srv.RunHeartbeats(make(chan struct{}))
 
