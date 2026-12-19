@@ -1,10 +1,13 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -21,6 +24,8 @@ type Config struct {
 	// shard queues up and shows in p99 even on a laptop.
 	MaxInFlight int
 	ServiceTime time.Duration
+	// HeartbeatInterval is the period between reports to the coordinator.
+	HeartbeatInterval time.Duration
 	// SyncReplication selects synchronous or asynchronous replication.
 	SyncReplication bool
 }
@@ -55,10 +60,59 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// RunHeartbeats sends heartbeats to the coordinator until stop is closed.
+// RunHeartbeats reports liveness immediately and then at a fixed interval.
+// A failed report is retried on the next tick; it does not stop KV serving.
 func (s *Server) RunHeartbeats(stop <-chan struct{}) {
-	// TODO(#19)
-	<-stop
+	interval := s.cfg.HeartbeatInterval
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	httpClient := &http.Client{Timeout: time.Second}
+	failing := false
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if err := s.sendHeartbeat(httpClient); err != nil {
+			if !failing {
+				log.Printf("heartbeat send failed node=%s: %v", s.cfg.ID, err)
+			}
+			failing = true
+		} else if failing {
+			log.Printf("heartbeat sending resumed node=%s", s.cfg.ID)
+			failing = false
+		}
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) sendHeartbeat(client *http.Client) error {
+	body, err := json.Marshal(api.Heartbeat{Node: s.cfg.ID, Addr: s.cfg.Advertise, At: time.Now()})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, s.cfg.Coordinator+"/heartbeat", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("coordinator returned %s", resp.Status)
+	}
+	return nil
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {

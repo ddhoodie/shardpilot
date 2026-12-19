@@ -15,6 +15,7 @@ x-node-flags: &node-flags
   - -coordinator=http://coordinator:8000
   - -max-inflight=2
   - -service-time=2ms
+  - -heartbeat-interval=${HEARTBEAT_INTERVAL:-500ms}
 
 services:
   coordinator:
@@ -26,6 +27,7 @@ services:
       - -forecaster=http://forecaster:7000
       - -policy=${POLICY:-static}
       - -replicas=${REPLICAS:-0}
+      - -heartbeat-timeout=${HEARTBEAT_TIMEOUT:-2s}
       - -load-log=/results/load.csv
     volumes:
       - ../results:/results

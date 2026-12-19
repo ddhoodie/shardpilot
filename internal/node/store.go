@@ -24,7 +24,8 @@ type shard struct {
 	writes int64
 }
 
-// Store keeps only the shards this node currently owns.
+// Store keeps primary shards and staged copies of backup shards. Only primary
+// shards are in owned and may serve client requests.
 type Store struct {
 	mu          sync.RWMutex
 	shards      map[shardmap.ShardID]*shard
@@ -158,7 +159,7 @@ func (s *Store) Export(id shardmap.ShardID) (api.ShardDump, error) {
 	return api.ShardDump{Shard: id, Data: data}, nil
 }
 
-// Import stores the dump and makes this node the owner of the shard.
+// Import stages a shard dump. ApplyMap decides whether it may serve clients.
 func (s *Store) Import(d api.ShardDump) {
 	sh := &shard{data: make(map[string][]byte, len(d.Data))}
 	for k, v := range d.Data {
@@ -166,7 +167,6 @@ func (s *Store) Import(d api.ShardDump) {
 	}
 	s.mu.Lock()
 	s.shards[d.Shard] = sh
-	s.owned[d.Shard] = true
 	s.mu.Unlock()
 }
 
