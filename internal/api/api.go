@@ -17,6 +17,7 @@
 //
 //	GET    /shardmap               shardmap.Map
 //	POST   /heartbeat              Heartbeat
+//	GET    /nodes/health           []NodeHealth
 package api
 
 import (
@@ -61,6 +62,15 @@ type Heartbeat struct {
 	Node shardmap.NodeID `json:"node"`
 	Addr string          `json:"addr"`
 	At   time.Time       `json:"at"`
+}
+
+// NodeHealth describes what the coordinator has observed, not whether the
+// node's in-memory shards have been restored after a restart.
+type NodeHealth struct {
+	Node       shardmap.NodeID `json:"node"`
+	State      string          `json:"state"` // starting, alive, or dead
+	LastSeen   *time.Time      `json:"last_seen,omitempty"`
+	DetectedAt *time.Time      `json:"detected_at,omitempty"`
 }
 
 type ReplicateRequest struct {

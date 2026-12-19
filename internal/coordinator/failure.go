@@ -2,15 +2,62 @@ package coordinator
 
 import (
 	"context"
+	"log"
+	"time"
 
 	"shardpilot/internal/shardmap"
 )
 
-// RunFailureDetector declares nodes dead after HeartbeatTimeout of silence
-// and starts recovery for every shard whose primary or replica was there.
+// RunFailureDetector records one failure event when a node has been silent
+// longer than HeartbeatTimeout. Promotion is handled by a later recovery step.
 func (c *Coordinator) RunFailureDetector(ctx context.Context) {
-	// TODO(#19)
-	<-ctx.Done()
+	if c.cfg.HeartbeatTimeout <= 0 {
+		<-ctx.Done()
+		return
+	}
+	interval := c.cfg.HeartbeatTimeout / 4
+	if interval > 250*time.Millisecond {
+		interval = 250 * time.Millisecond
+	}
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		c.detectFailures(time.Now())
+	}
+}
+
+func (c *Coordinator) detectFailures(now time.Time) {
+	type failure struct {
+		id        shardmap.NodeID
+		silentFor time.Duration
+	}
+	var failures []failure
+	c.mu.Lock()
+	for _, id := range c.cfg.Nodes {
+		if _, alreadyDead := c.dead[id]; alreadyDead {
+			continue
+		}
+		last := c.started
+		if seen, ok := c.lastSeen[id]; ok {
+			last = seen
+		}
+		if silentFor := now.Sub(last); silentFor > c.cfg.HeartbeatTimeout {
+			c.dead[id] = now
+			failures = append(failures, failure{id: id, silentFor: silentFor})
+		}
+	}
+	c.mu.Unlock()
+	for _, f := range failures {
+		log.Printf("node failure detected node=%s silent_for=%s timeout=%s at=%s", f.id, f.silentFor, c.cfg.HeartbeatTimeout, now.Format(time.RFC3339Nano))
+	}
 }
 
 // failover promotes a replica to primary and bumps the shard epoch so the
